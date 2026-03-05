@@ -35,10 +35,7 @@ def count_trainable_params(m: nn.Module) -> int:
 def remap_8_to_2(y: np.ndarray) -> np.ndarray:
     """
     old 0,1,2,3 -> new 0
-    old 4 -> new 1
-    old 5 -> new 1
-    old 6 -> new 1
-    old 7 -> new 1
+    old 4,5,6,7 -> new 1
     """
     y = np.asarray(y, dtype=np.int64)
     mapping = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)
@@ -185,7 +182,9 @@ def main(config: Dict[str, Any]) -> None:
                     freeze_backbone=True,   # head-only al inicio
                 ).to(device)
 
-                logger.info(f"Model: {config['model_name']} | Trainable params start: {count_trainable_params(model):,}")
+                logger.info(
+                    f"Model: {config['model_name']} | Trainable params start: {count_trainable_params(model):,}"
+                )
 
                 # --- Class weights por fold
                 y_tr_fold = np.asarray(y_train)[tr_idx]
@@ -230,12 +229,11 @@ def main(config: Dict[str, Any]) -> None:
                 best_epoch = -1
                 best_state = None
 
-
                 # ---------------------------
-                # Early stopping setup
+                # Early stopping setup (por fold)
                 # ---------------------------
                 use_es = bool(config.get("early_stopping", False))
-                es_metric = str(config.get("early_stopping_metric", "val_f1_macro"))
+                es_metric = str(config.get("early_stopping_metric", "f1_macro"))  # ojo: keys vienen de evaluate()
                 es_mode = str(config.get("early_stopping_mode", "max")).lower()
                 es_patience = int(config.get("early_stopping_patience", 10))
                 es_min_delta = float(config.get("early_stopping_min_delta", 0.0))
@@ -249,9 +247,24 @@ def main(config: Dict[str, Any]) -> None:
                 no_improve = 0
                 early_stopped = False
                 early_stop_epoch = None
-                # epoch para soltar el backbone
-                # prioridad: unfreeze_backbone_epoch, fallback: freeze_epochs
-                unfreeze_backbone_epoch = int(config.get("unfreeze_backbone_epoch", int(config.get("freeze_epochs", 10))))
+
+                # Epoch para soltar el backbone:
+                # prioridad: unfreeze_backbone_epoch, fallback: freeze_epochs, fallback final: 0
+                if "unfreeze_backbone_epoch" in config:
+                    unfreeze_backbone_epoch = int(config["unfreeze_backbone_epoch"])
+                elif "freeze_epochs" in config:
+                    unfreeze_backbone_epoch = int(config["freeze_epochs"])
+                    logger.warning(
+                        "No encuentro 'unfreeze_backbone_epoch' en config; usando freeze_epochs=%d",
+                        unfreeze_backbone_epoch,
+                    )
+                else:
+                    unfreeze_backbone_epoch = 0
+                    logger.warning(
+                        "No encuentro 'unfreeze_backbone_epoch' ni 'freeze_epochs' en config; usando 0"
+                    )
+
+                mlflow.log_param("unfreeze_backbone_epoch_used", unfreeze_backbone_epoch)
 
                 for epoch in range(int(config["num_epochs"])):
 
@@ -261,7 +274,6 @@ def main(config: Dict[str, Any]) -> None:
                         if hasattr(model, "unfreeze_backbone"):
                             model.unfreeze_backbone()
                         else:
-                            # fallback por si tu clase no lo tiene
                             for p in model.backbone.parameters():
                                 p.requires_grad = True
 
@@ -274,6 +286,10 @@ def main(config: Dict[str, Any]) -> None:
                         )
                         logger.info(f"Trainable params: {count_trainable_params(model):,}")
 
+                        if use_es and es_reset_on_unfreeze:
+                            no_improve = 0
+
+                    # --- train / val
                     train_out = train_one_epoch(
                         model,
                         train_loader,
@@ -293,43 +309,7 @@ def main(config: Dict[str, Any]) -> None:
                         verbose=False,
                         return_dict=True,
                     )
-                    # ---------------------------
-                    # Early stopping check
-                    # ---------------------------
-                    if use_es:
-                        current = val_out.get(es_metric, None)
 
-                        # si no existe la métrica pedida, avisa temprano
-                        if current is None:
-                            raise KeyError(f"early_stopping_metric='{es_metric}' no está en val_out. Keys: {list(val_out.keys())}")
-
-                        # NaN-safe
-                        current = float(current)
-                        if current == current:  # no NaN
-                            improved = False
-                            if es_mode == "max":
-                                improved = (current > best_es_value + es_min_delta)
-                            else:
-                                improved = (current < best_es_value - es_min_delta)
-
-                            if improved:
-                                best_es_value = current
-                                no_improve = 0
-                            else:
-                                no_improve += 1
-
-                            # log a MLflow (opcional pero útil)
-                            mlflow.log_metric("es_no_improve", float(no_improve), step=epoch + 1)
-                            mlflow.log_metric(f"es_best_{es_metric}", float(best_es_value), step=epoch + 1)
-
-                            if (epoch + 1) >= es_min_epochs and no_improve >= es_patience:
-                                early_stopped = True
-                                early_stop_epoch = epoch + 1
-                                logger.info(
-                                    f"[Fold {fold}] EARLY STOPPING at epoch {early_stop_epoch} "
-                                    f"(best {es_metric}={best_es_value:.4f}, patience={es_patience})"
-                                )
-                                break
                     # --- log por época (MLflow)
                     mlflow.log_metric("train_loss", float(train_out["train_loss"]), step=epoch + 1)
                     mlflow.log_metric("train_acc", float(train_out["train_acc"]), step=epoch + 1)
@@ -356,7 +336,7 @@ def main(config: Dict[str, Any]) -> None:
                         f"val_acc={val_out.get('acc', float('nan')):.4f} val_f1={val_out.get('f1_macro', float('nan')):.4f}"
                     )
 
-                    # --- best checkpoint by val f1 macro
+                    # --- best checkpoint by val f1 macro (para cargar luego)
                     val_f1 = val_out.get("f1_macro", float("nan"))
                     if val_f1 == val_f1 and float(val_f1) > best_val_f1:
                         best_val_f1 = float(val_f1)
@@ -365,16 +345,59 @@ def main(config: Dict[str, Any]) -> None:
 
                     scheduler.step()
 
+                    # ---------------------------
+                    # Early stopping check (AL FINAL, después de log/history/scheduler)
+                    # ---------------------------
+                    if use_es:
+                        current = val_out.get(es_metric, None)
+                        if current is None:
+                            raise KeyError(
+                                f"early_stopping_metric='{es_metric}' no está en val_out. "
+                                f"Keys: {list(val_out.keys())}"
+                            )
+
+                        current = float(current)
+                        if current == current:  # no NaN
+                            if es_mode == "max":
+                                improved = current > (best_es_value + es_min_delta)
+                            else:
+                                improved = current < (best_es_value - es_min_delta)
+
+                            if improved:
+                                best_es_value = current
+                                no_improve = 0
+                            else:
+                                no_improve += 1
+
+                            mlflow.log_metric("es_no_improve", float(no_improve), step=epoch + 1)
+                            mlflow.log_metric(f"es_best_{es_metric}", float(best_es_value), step=epoch + 1)
+
+                            if (epoch + 1) >= es_min_epochs and no_improve >= es_patience:
+                                early_stopped = True
+                                early_stop_epoch = epoch + 1
+                                logger.info(
+                                    f"[Fold {fold}] EARLY STOPPING at epoch {early_stop_epoch} "
+                                    f"(best {es_metric}={best_es_value:.4f}, patience={es_patience})"
+                                )
+                                break
+
                 # --- save learning curves
                 save_history(history, fold_dir, prefix="fold")
 
-                # --- load best
+                # --- load best (por val f1 macro)
                 if best_state is not None:
                     model.load_state_dict(best_state)
-                    logger.info(f"Fold {fold}: loaded BEST checkpoint from epoch {best_epoch} (val_f1={best_val_f1:.4f})")
+                    logger.info(
+                        f"Fold {fold}: loaded BEST checkpoint from epoch {best_epoch} (val_f1={best_val_f1:.4f})"
+                    )
 
                 mlflow.log_metric("best_val_f1_macro", float(best_val_f1))
                 mlflow.log_metric("best_epoch", float(best_epoch))
+
+                # --- Early stopping metrics (POR FOLD, dentro del run del fold)
+                mlflow.log_metric("early_stopped", float(1.0 if early_stopped else 0.0))
+                if early_stop_epoch is not None:
+                    mlflow.log_metric("early_stop_epoch", float(early_stop_epoch))
 
                 # --- TRAIN bundle
                 train_eval_loader = DataLoader(
@@ -405,6 +428,8 @@ def main(config: Dict[str, Any]) -> None:
                     "fold": fold,
                     "best_epoch": int(best_epoch),
                     "best_val_f1_macro": float(best_val_f1),
+                    "early_stopped": bool(early_stopped),
+                    "early_stop_epoch": int(early_stop_epoch) if early_stop_epoch is not None else None,
                     "test_acc": float(test_out["acc"]),
                     "test_f1_macro": float(test_out["f1_macro"]),
                     "test_auc_ovr_macro": float(test_out.get("auc_ovr_macro", float("nan"))),
@@ -415,10 +440,8 @@ def main(config: Dict[str, Any]) -> None:
                     f"[Fold {fold}] TEST acc={fold_summary['test_acc']:.4f} "
                     f"f1={fold_summary['test_f1_macro']:.4f} auc={fold_summary['test_auc_ovr_macro']:.4f}"
                 )
-        mlflow.log_metric("early_stopped", float(1.0 if early_stopped else 0.0))
-        if early_stop_epoch is not None:
-            mlflow.log_metric("early_stop_epoch", float(early_stop_epoch))
-                # --- summary global del run
+
+        # --- summary global del run (padre)
         summary = {
             "folds": fold_summaries,
             "mean_test_acc": float(np.mean([f["test_acc"] for f in fold_summaries])) if fold_summaries else float("nan"),

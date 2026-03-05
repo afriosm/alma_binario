@@ -7,22 +7,22 @@ DEFAULT_CONFIG: dict = {
     "num_workers": 4,
 
     # ---- modelo simple (1 backbone)
-    "model_name": "resnet152",     # <- backbone único (timm)
-    "pretrained": True,
+    "model_name": "efficientnetv2_s",     # <- backbone único (timm)
+    "pretrained": False,
     "num_classes": 2,
 
     # ---- entrenamiento
-    "num_epochs": 100,
+    "num_epochs": 30,
     "learning_rate": 3e-4,
     "weight_decay": 1e-2,
     "step_size": 15,
     "gamma": 0.9,
     "mixed_precision": True,
-    "unfreeze_backbone_epoch": 50,
+    "unfreeze_backbone_epoch": 15,
     # ---- early stopping
-    "early_stopping": True,
-    "early_stopping_metric": "val_f1_macro",  # o "val_log_loss"
-    "early_stopping_mode": "max",             # "max" si f1/acc, "min" si loss
+    "early_stopping": False,
+    "early_stopping_metric": "log_loss",  # o "val_log_loss"
+    "early_stopping_mode": "min",             # "max" si f1/acc, "min" si loss
     "early_stopping_patience": 8,             # epochs sin mejora
     "early_stopping_min_delta": 1e-3,         # mejora mínima para contar como mejora real
     "early_stopping_min_epochs": 10,          # no parar antes de esto
